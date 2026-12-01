@@ -1,6 +1,7 @@
 import sys
 import unittest
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from desktop_pet import VisionSettings, WatchSettings, WindowClosedError, WindowObserver
-from desktop_pet.vision.capture import CapturedFrame, Window
+from desktop_pet.vision.capture import CaptureSession, CapturedFrame, Window, _NativeCaptureSession
 from desktop_pet.vision.cli import main
 from desktop_pet.vision.models import MODEL_FILES, MODEL_REVISION, install_model, installed_model, model_home
 from desktop_pet.vision.pipeline import WatchPipeline
@@ -38,7 +39,8 @@ class VisionRuntimeTests(unittest.TestCase):
                 "DESKTOP_PET_FOCUS=image\n"
                 "DESKTOP_PET_LONG_EDGE_PX=768\n"
                 "DESKTOP_PET_MAX_FRAME_AGE_S=30\n"
-                "DESKTOP_PET_DETECT_CHANGES=false\n",
+                "DESKTOP_PET_DETECT_CHANGES=false\n"
+                "DESKTOP_PET_OCR_MAX_FPS=0.25\n",
                 encoding="utf-8-sig",
             )
             with (
@@ -55,7 +57,8 @@ class VisionRuntimeTests(unittest.TestCase):
                 self.assertFalse(WatchSettings().detect_changes)
                 self.assertEqual(
                     main([
-                        "vision", "watch", "--long-edge", "960", "--focus", "screen", "--change-detection"
+                        "vision", "watch", "--long-edge", "960", "--focus", "screen",
+                        "--change-detection", "--ocr",
                     ]),
                     0,
                 )
@@ -63,6 +66,8 @@ class VisionRuntimeTests(unittest.TestCase):
                 self.assertEqual(model.call_args.args[0].focus, "screen")
                 self.assertTrue(watch.call_args.args[2].detect_changes)
                 self.assertEqual(watch.call_args.args[2].max_frame_age_s, 30)
+                self.assertTrue(watch.call_args.args[2].ocr_enabled)
+                self.assertEqual(watch.call_args.args[2].ocr_max_fps, 0.25)
 
     def test_uses_first_complete_caption_and_infers_scene(self) -> None:
         observation = parse_observation(
@@ -144,7 +149,7 @@ class VisionRuntimeTests(unittest.TestCase):
         ))
         handles = []
 
-        def capture(window, session_id, offer):
+        def capture(window, session_id, offer, *, max_fps):
             self.assertEqual(window, target)
             handle = Mock(closed=False)
             handles.append(handle)
@@ -204,6 +209,7 @@ class VisionRuntimeTests(unittest.TestCase):
                 "windows_capture": SimpleNamespace(WindowsCapture=windows_capture),
             }),
             patch("desktop_pet.vision.capture._require_windows"),
+            patch("desktop_pet.vision.pipeline.CaptureSession", _NativeCaptureSession),
             patch("desktop_pet.vision.pipeline.current_target") as check_window,
             WindowObserver(model=model) as observer,
         ):
@@ -215,6 +221,19 @@ class VisionRuntimeTests(unittest.TestCase):
         windows_capture.assert_called_once_with(monitor_index=2, cursor_capture=False)
         check_window.assert_not_called()
         control.stop.assert_called_once()
+
+    def test_native_worker_crash_is_reported_as_python_error(self) -> None:
+        process = Mock(stdin=BytesIO(), stdout=BytesIO())
+        process.wait.return_value = -1073741819
+        with (
+            patch("desktop_pet.vision.capture._require_windows"),
+            patch("desktop_pet.vision.capture.subprocess.CREATE_NO_WINDOW", 0, create=True),
+            patch("desktop_pet.vision.capture.subprocess.Popen", return_value=process),
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"0xC0000005"):
+                CaptureSession(None, 1, Mock())
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stdout.closed)
 
     def test_interrupted_install_keeps_the_previous_local_record(self) -> None:
         with TemporaryDirectory() as directory:
@@ -233,6 +252,61 @@ class VisionRuntimeTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     install_model()
                 self.assertEqual(installed_model(), (snapshot.resolve(), MODEL_REVISION))
+
+    def test_read_pairs_same_frame_and_discards_paused_result(self) -> None:
+        vision_finished = Event()
+        ocr_started = Event()
+        allow_ocr_to_finish = Event()
+
+        def infer(image):
+            number = image.getpixel((0, 0))[0]
+            vision_finished.set()
+            return InferenceResult(
+                VisionObservation("ok", "other", f"Frame {number}", (), None), 1, 1, 5, 1
+            )
+
+        def capture(_, session_id, offer, *, max_fps):
+            captured = frame(session_id, session_id)
+            captured.bgra[2] = session_id
+            offer(captured)
+            return Mock(closed=False)
+
+        def recognize(bgra):
+            ocr_started.set()
+            if not allow_ocr_to_finish.wait(timeout=4):
+                raise RuntimeError("The test did not release OCR.")
+            return f"Text on frame {bgra[2]}"
+
+        observer = WindowObserver(
+            model=SimpleNamespace(infer=infer), settings=WatchSettings(ocr_enabled=True)
+        )
+        with (
+            patch("desktop_pet.vision.pipeline.CaptureSession", side_effect=capture),
+            patch("desktop_pet.vision.pipeline.ScreenOcr", return_value=SimpleNamespace(recognize=recognize)),
+            observer,
+        ):
+            try:
+                self.assertTrue(ocr_started.wait(timeout=2))
+                self.assertTrue(vision_finished.wait(timeout=2))
+                self.assertIsNone(observer.read())
+                self.assertIsNone(observer.read_ocr())
+                observer.pause()
+                observer.resume()
+                allow_ocr_to_finish.set()
+                ocr = observer.read_ocr(timeout_s=2)
+                self.assertIsNotNone(ocr)
+                self.assertEqual((ocr.session_id, ocr.frame_id), (2, 2))
+                self.assertEqual(ocr.as_dict()["kind"], "ocr")
+                self.assertEqual(ocr.text, "Text on frame 2")
+                result = observer.read(timeout_s=2)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.observation.description, "Frame 2")
+                self.assertEqual((result.session_id, result.frame_id), (2, 2))
+                self.assertEqual((result.ocr.session_id, result.ocr.frame_id), (2, 2))
+                self.assertEqual(result.captured_at, result.ocr.captured_at)
+                self.assertEqual(result.as_dict()["ocr"]["text"], "Text on frame 2")
+            finally:
+                allow_ocr_to_finish.set()
 
     def test_windows_symlink_failure_retries_with_same_cache_and_one_worker(self) -> None:
         with TemporaryDirectory() as directory:

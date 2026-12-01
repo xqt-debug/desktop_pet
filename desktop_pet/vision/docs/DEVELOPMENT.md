@@ -14,7 +14,8 @@
 | `VisionModel.infer(image: PIL.Image.Image) -> InferenceResult` | 同步处理一张 RGB 图片。结果包含 `observation`、预处理和推理耗时、生成 token 数与图像切片数 |
 | `WindowObserver(target=None, model=..., settings=None)` | 用已构建的模型观察指定 `Window` 或主显示器。可用 `WatchSettings` 调整采样上限、变化检测和帧有效期 |
 | `WindowObserver.start() -> WindowObserver` | 开始观察，也可用 `with` 自动调用 |
-| `WindowObserver.read(timeout_s=0.0) -> WindowObservation \| None` | 读取一个有效期内的最新结果。默认立即检查，超时或已暂停时返回 `None`，目标关闭时抛出 `WindowClosedError` |
+| `WindowObserver.read(timeout_s=0.0) -> WindowObservation \| None` | 读取一个有效期内的最新结果，启用 OCR 时附上同一帧的 `ocr`。默认立即检查，超时或已暂停时返回 `None`，目标关闭时抛出 `WindowClosedError` |
+| `WindowObserver.read_ocr(timeout_s=0.0) -> OcrObservation \| None` | OCR 完成后可先取得文字，`read()` 仍可取得组对结果。OCR 工作线程出错时两种读取方式都抛出 `OcrError` |
 | `WindowObserver.pause()` / `resume()` | 停止采集并清理待处理结果，或恢复原目标的新会话 |
 | `WindowObserver.stats() -> dict` | 返回计数、采集及语义 FPS、延迟分布。退出后也可以读取 |
 | `WindowObserver.close()` | 停止采集并等待正在运行的推理完成。可重复调用。关闭后的对象需要重新创建 |
@@ -29,14 +30,16 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `capture.py` | 枚举窗口、验证目标身份、使用 Windows Graphics Capture 采集 |
+| `capture.py` | 枚举窗口、验证目标身份、管理采集子进程和读取帧 |
+| `capture_worker.py` | 在独立进程中运行 Windows Graphics Capture，通过管道发送内存帧 |
 | `models.py` | 固定权重清单、本地缓存与安装记录 |
 | `vision.py` | Transformers 单图推理、字段校验与部分结果降级 |
-| `pipeline.py` | 观察器生命周期、采集帧单槽、推理线程、结果单槽和 CLI 观察循环 |
+| `ocr.py` | RapidOCR / ONNX Runtime CPU 识别和 OCR 结果格式 |
+| `pipeline.py` | 观察器生命周期、分发采集帧、视觉与 OCR 的线程和单槽、CLI 观察循环 |
 | `metrics.py` | 延迟分布和进程、GPU 资源采样 |
 | `cli.py` | CLI 参数解析、状态输出和单图基准入口 |
 
-WGC 回调复制最新采集帧后交给推理线程。推理线程负责变化检测和推理，结果从单槽交回调用线程。暂停、恢复和窗口最小化都会通过会话编号隔离旧帧。截图只保存在内存中，Python 接口返回结构化数据。
+每次打开观察都会创建一个采集子进程，隔离 Windows Graphics Capture 的原生资源。关闭时通知子进程退出，等它结束后释放管道。采集进程意外退出会转成 Python 异常。WGC 回调复制采集帧并保留一张最新帧，限频后通过管道传输原始像素。视觉线程通过限频和变化检测选择一帧，启用 OCR 时把同一帧送给 OCR 线程，两路结果合并后才发布。两路耗时独立记录，任一结果过期时丢弃该组。暂停、恢复和窗口最小化都会通过会话编号隔离旧帧。截图只保存在内存中，Python 接口返回结构化数据。
 
 ## 本地开发和打包
 

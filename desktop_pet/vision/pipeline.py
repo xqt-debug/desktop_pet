@@ -3,16 +3,18 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from math import isfinite
 from threading import Condition, Thread
 from time import monotonic, sleep
 from types import TracebackType
-from typing import NoReturn
+from typing import NoReturn, TypeVar
 
 from .capture import CaptureSession, CapturedFrame, Window, current_target, is_minimized
 from .config import as_bool, setting
 from .metrics import LatencyHistogram, ResourceSampler
+from .ocr import OcrError, OcrObservation, ScreenOcr
 from .vision import InferenceResult, VisionModel, VisionObservation
 
 
@@ -31,6 +33,15 @@ class WatchSettings:
     detect_changes: bool = field(
         default_factory=lambda: setting("DESKTOP_PET_DETECT_CHANGES", True, as_bool)
     )
+    ocr_enabled: bool = field(
+        default_factory=lambda: setting("DESKTOP_PET_OCR_ENABLED", False, as_bool)
+    )
+    ocr_max_fps: float = field(
+        default_factory=lambda: setting("DESKTOP_PET_OCR_MAX_FPS", 0.5, float)
+    )
+    ocr_max_frame_age_s: float = field(
+        default_factory=lambda: setting("DESKTOP_PET_OCR_MAX_FRAME_AGE_S", 10.0, float)
+    )
 
     def __post_init__(self) -> None:
         if not 0.1 <= self.max_inferences_fps <= 60:
@@ -39,6 +50,12 @@ class WatchSettings:
             raise ValueError("change_threshold (DESKTOP_PET_CHANGE_THRESHOLD) must be finite and nonnegative.")
         if not isfinite(self.max_frame_age_s) or self.max_frame_age_s <= 0:
             raise ValueError("max_frame_age_s (DESKTOP_PET_MAX_FRAME_AGE_S) must be finite and positive.")
+        if not 0.1 <= self.ocr_max_fps <= 60:
+            raise ValueError("ocr_max_fps (DESKTOP_PET_OCR_MAX_FPS) must be between 0.1 and 60.")
+        if not isfinite(self.ocr_max_frame_age_s) or self.ocr_max_frame_age_s <= 0:
+            raise ValueError(
+                "ocr_max_frame_age_s (DESKTOP_PET_OCR_MAX_FRAME_AGE_S) must be finite and positive."
+            )
 
 
 @dataclass(frozen=True)
@@ -49,9 +66,10 @@ class WindowObservation:
     window: Window | None
     observation: VisionObservation
     latency_ms: dict[str, float]
+    ocr: OcrObservation | None = None
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema_version": 1,
             "session_id": self.session_id,
             "frame_id": self.frame_id,
@@ -60,6 +78,9 @@ class WindowObservation:
             **asdict(self.observation),
             "latency_ms": self.latency_ms.copy(),
         }
+        if self.ocr is not None:
+            payload["ocr"] = self.ocr.as_dict()
+        return payload
 
 
 @dataclass(frozen=True)
@@ -70,6 +91,34 @@ class FrameResult:
     received_at_s: float
     queue_ms: float
     result: InferenceResult
+    ocr: _OcrResult | None = None
+
+
+@dataclass(frozen=True)
+class _OcrResult:
+    session_id: int
+    frame_id: int
+    captured_at: str
+    received_at_s: float
+    inference_ms: float
+    text: str
+
+    def as_observation(self, target: Window | None, age_s: float) -> OcrObservation:
+        return OcrObservation(
+            self.session_id,
+            self.frame_id,
+            self.captured_at,
+            target,
+            self.text,
+            {"inference": round(self.inference_ms, 1), "end_to_end": round(age_s * 1000, 1)},
+        )
+
+
+@dataclass
+class _OcrTask:
+    frame: CapturedFrame
+    finished: bool = False
+    result: _OcrResult | None = None
 
 
 class WatchPipeline:
@@ -87,9 +136,27 @@ class WatchPipeline:
         self._last_frame_at_s = 0.0
         self._error: str | None = None
         self._worker = Thread(target=self._infer, name="vision-inference")
+        self._ocr_task: _OcrTask | None = None
+        self._ocr_result: _OcrResult | None = None
+        self._ocr_error: str | None = None
+        self._ocr_worker = (
+            Thread(target=self._infer_ocr, name="screen-ocr") if settings.ocr_enabled else None
+        )
+        self._max_fps = settings.max_inferences_fps
+        self._max_frame_age_s = settings.max_frame_age_s
+        if settings.ocr_enabled:
+            self._max_fps = min(self._max_fps, settings.ocr_max_fps)
+            self._max_frame_age_s = min(self._max_frame_age_s, settings.ocr_max_frame_age_s)
 
     def start(self) -> None:
         self._worker.start()
+        if self._ocr_worker is not None:
+            try:
+                self._ocr_worker.start()
+            except BaseException:
+                self._ocr_worker = None
+                self.finish()
+                raise
 
     def open_session(self) -> int:
         with self._changed:
@@ -103,6 +170,8 @@ class WatchPipeline:
             self._active = False
             self._frame = None
             self._result = None
+            self._ocr_task = None
+            self._ocr_result = None
             self._changed.notify_all()
 
     def finish(self) -> None:
@@ -110,6 +179,8 @@ class WatchPipeline:
             self._stopping = True
             self._changed.notify_all()
         self._worker.join()
+        if self._ocr_worker is not None:
+            self._ocr_worker.join()
 
     def offer(self, frame: CapturedFrame) -> None:
         with self._changed:
@@ -119,7 +190,7 @@ class WatchPipeline:
             self._counts["frames_overwritten"] += self._frame is not None
             self._last_frame_at_s = frame.received_at_s
             self._frame = frame
-            self._changed.notify()
+            self._changed.notify_all()
 
     def poll(self, target: Window | None) -> WindowObservation | None:
         with self._changed:
@@ -128,16 +199,20 @@ class WatchPipeline:
             self._result = None
             if error is not None:
                 raise RuntimeError(error)
+            if self._ocr_error is not None:
+                raise OcrError(self._ocr_error)
             if not self._active or result is None or result.session_id != self._session_id:
                 return None
             age_s = monotonic() - result.received_at_s
             self._ages.add(age_s * 1000)
-            if age_s > self.settings.max_frame_age_s:
+            if age_s > self._max_frame_age_s:
                 self._counts["expired_results"] += 1
                 return None
             observation = result.result.observation
             assert observation is not None
             self._counts[f"published_{observation.status}"] += 1
+            if result.ocr is not None:
+                self._counts["paired_published"] += 1
         return WindowObservation(
             result.session_id,
             result.frame_id,
@@ -150,7 +225,22 @@ class WatchPipeline:
                 "inference": round(result.result.inference_ms, 1),
                 "end_to_end": round(age_s * 1000, 1),
             },
+            result.ocr.as_observation(target, age_s) if result.ocr is not None else None,
         )
+
+    def poll_ocr(self, target: Window | None) -> OcrObservation | None:
+        with self._changed:
+            if self._ocr_error is not None:
+                raise OcrError(self._ocr_error)
+            result, self._ocr_result = self._ocr_result, None
+            if not self._active or result is None or result.session_id != self._session_id:
+                return None
+            age_s = monotonic() - result.received_at_s
+            if age_s > self.settings.ocr_max_frame_age_s:
+                self._counts["ocr_expired_results"] += 1
+                return None
+            self._counts["ocr_published"] += 1
+        return result.as_observation(target, age_s)
 
     def no_frames_for(self, seconds: float) -> bool:
         with self._changed:
@@ -168,7 +258,7 @@ class WatchPipeline:
 
     def _take_frame(self, not_before_s: float, session_id: int) -> CapturedFrame | None:
         with self._changed:
-            while not self._stopping:
+            while not self._stopping and self._ocr_error is None:
                 if self._frame is None:
                     self._changed.wait()
                     continue
@@ -184,6 +274,47 @@ class WatchPipeline:
         with self._changed:
             self._counts[name] += 1
 
+    def _infer_ocr(self) -> None:
+        try:
+            engine = ScreenOcr()
+            while True:
+                task = frame = None
+                with self._changed:
+                    self._changed.wait_for(lambda: self._stopping or self._ocr_task is not None)
+                    if self._stopping:
+                        return
+                    task, self._ocr_task = self._ocr_task, None
+                    assert task is not None
+                    frame = task.frame
+                    began_s = monotonic()
+                    if began_s - frame.received_at_s > self.settings.ocr_max_frame_age_s:
+                        self._counts["ocr_expired_frames"] += 1
+                        task.finished = True
+                        self._changed.notify_all()
+                        continue
+                text = engine.recognize(frame.bgra)
+                completed_s = monotonic()
+                with self._changed:
+                    if self._active and frame.session_id == self._session_id:
+                        if completed_s - frame.received_at_s > self.settings.ocr_max_frame_age_s:
+                            self._counts["ocr_expired_results"] += 1
+                        else:
+                            task.result = _OcrResult(
+                                frame.session_id, frame.frame_id, frame.captured_at.isoformat(),
+                                frame.received_at_s, (completed_s - began_s) * 1000, text,
+                            )
+                            self._counts["ocr_results_overwritten"] += self._ocr_result is not None
+                            self._ocr_result = task.result
+                    task.finished = True
+                    self._changed.notify_all()
+        except Exception as error:
+            with self._changed:
+                self._ocr_task = None
+                self._ocr_result = None
+                self._ocr_error = f"OCR worker failed ({type(error).__name__}): {error}"
+                self._counts["ocr_errors"] += 1
+                self._changed.notify_all()
+
     def _infer(self) -> None:
         from PIL import Image, ImageChops
 
@@ -193,7 +324,7 @@ class WatchPipeline:
         baseline = None
         while True:
             # Release full-size buffers before blocking for the next frame.
-            frame = image = rgb = None
+            frame = image = rgb = ocr_task = None
             frame = self._take_frame(not_before_s, session_id)
             if frame is None:
                 return
@@ -202,7 +333,7 @@ class WatchPipeline:
                 consecutive_errors = 0
                 baseline = None
             began_s = monotonic()
-            if began_s - frame.received_at_s > self.settings.max_frame_age_s:
+            if began_s - frame.received_at_s > self._max_frame_age_s:
                 self._count("expired_frames")
                 continue
             try:
@@ -223,13 +354,19 @@ class WatchPipeline:
                 rgb = image.convert("RGB")
                 prepared_s = monotonic()
                 with self._changed:
+                    if self._ocr_error is not None:
+                        return
                     if not self._active or frame.session_id != self._session_id:
                         continue
-                    if prepared_s - frame.received_at_s > self.settings.max_frame_age_s:
+                    if prepared_s - frame.received_at_s > self._max_frame_age_s:
                         self._counts["expired_frames"] += 1
                         continue
                     self._counts["inference_attempts"] += 1
-                not_before_s = prepared_s + 1 / self.settings.max_inferences_fps
+                    if self._ocr_worker is not None:
+                        # Pair by dispatching the same frame before calling the visual model.
+                        ocr_task = self._ocr_task = _OcrTask(frame)
+                        self._changed.notify_all()
+                not_before_s = prepared_s + 1 / self._max_fps
                 output = self.model.infer(rgb)
             except Exception as error:
                 self._count("inference_errors")
@@ -250,14 +387,24 @@ class WatchPipeline:
                 continue
             if output.observation.status == "partial":
                 self._count("invalid_outputs")
-            completed_s = monotonic()
             with self._changed:
+                if ocr_task is not None:
+                    deadline_s = frame.received_at_s + self._max_frame_age_s
+                    self._changed.wait_for(
+                        lambda: ocr_task.finished or self._ocr_error is not None or self._stopping
+                        or not self._active or session_id != self._session_id,
+                        timeout=max(deadline_s - monotonic(), 0.0),
+                    )
                 if not self._active or frame.session_id != self._session_id:
                     continue
+                completed_s = monotonic()
                 age_s = completed_s - frame.received_at_s
-                if age_s > self.settings.max_frame_age_s:
+                if age_s > self._max_frame_age_s:
                     self._ages.add(age_s * 1000)
                     self._counts["expired_results"] += 1
+                    continue
+                ocr_result = ocr_task.result if ocr_task is not None else None
+                if ocr_task is not None and ocr_result is None:
                     continue
                 if output.observation.status == "ok":
                     baseline = thumbnail
@@ -267,11 +414,15 @@ class WatchPipeline:
                 self._result = FrameResult(
                     frame.session_id, frame.frame_id, frame.captured_at.isoformat(),
                     frame.received_at_s, (began_s - frame.received_at_s) * 1000, output,
+                    ocr_result,
                 )
 
 
 class WindowClosedError(RuntimeError):
     """The selected window is gone and must be selected again."""
+
+
+_Observation = TypeVar("_Observation", WindowObservation, OcrObservation)
 
 
 class WindowObserver:
@@ -328,7 +479,19 @@ class WindowObserver:
         self._refresh_capture()
 
     def read(self, timeout_s: float = 0.0) -> WindowObservation | None:
-        """Return the next fresh observation, or None when paused or timed out."""
+        """Return the next fresh observation, including same-frame OCR when enabled."""
+        return self._read_result(self._pipeline.poll, timeout_s)
+
+    def read_ocr(self, timeout_s: float = 0.0) -> OcrObservation | None:
+        """Return the OCR result for a selected frame as soon as OCR is done."""
+        if not self._pipeline.settings.ocr_enabled:
+            self._require_started()
+            return None
+        return self._read_result(self._pipeline.poll_ocr, timeout_s)
+
+    def _read_result(
+        self, poll: Callable[[Window | None], _Observation | None], timeout_s: float
+    ) -> _Observation | None:
         self._require_started()
         if not isfinite(timeout_s) or timeout_s < 0:
             raise ValueError("timeout_s must be finite and nonnegative.")
@@ -338,7 +501,7 @@ class WindowObserver:
             if self._paused:
                 return None
             if self._capture is not None:
-                result = self._pipeline.poll(target)
+                result = poll(target)
                 if result is not None:
                     return result
             remaining_s = deadline_s - monotonic()
@@ -387,7 +550,10 @@ class WindowObserver:
         if self._capture is None:
             try:
                 session_id = self._pipeline.open_session()
-                self._capture = CaptureSession(target, session_id, self._pipeline.offer)
+                self._capture = CaptureSession(
+                    target, session_id, self._pipeline.offer,
+                    max_fps=max(10.0, self._pipeline.settings.max_inferences_fps),
+                )
             except BaseException:
                 self._pipeline.close_session()
                 raise

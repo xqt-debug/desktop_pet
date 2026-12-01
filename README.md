@@ -30,6 +30,8 @@ uv run --no-sync python -m desktop_pet vision watch --hwnd 0x123456
 
 每条视觉观测作为一行 JSON 写到标准输出。状态消息和结束时的统计写到标准错误。可以用 `--duration` 限制运行秒数，用 `--no-change-detection` 对比关闭静态检测后的流程，用 `--device cpu` 调试本地推理。
 
+加上 `--ocr` 可同时识别屏幕文字。OCR 与模型并行处理同一帧，图片描述和文字在同一条结果中输出。Python 用法见 [异步 OCR](desktop_pet/vision/docs/USAGE.md#异步-ocr)。
+
 ## 单图调试
 
 ```powershell

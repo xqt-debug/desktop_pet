@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from threading import Event
+from threading import Event, Thread
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -101,9 +104,10 @@ def _primary_monitor_index() -> int:
     raise RuntimeError("No primary display is available for capture.")
 
 
-class CaptureSession:
+class _NativeCaptureSession:
     def __init__(
-        self, target: Window | None, session_id: int, offer: Callable[[CapturedFrame], None]
+        self, target: Window | None, session_id: int, offer: Callable[[CapturedFrame], None],
+        *, max_fps: float = 10.0,
     ) -> None:
         _require_windows()
         from windows_capture import WindowsCapture
@@ -117,15 +121,19 @@ class CaptureSession:
             self._capture = WindowsCapture(window_hwnd=target.hwnd, cursor_capture=False, **options)
         self._closed = Event()
         frame_id = 0
+        next_frame_at_s = 0.0
 
         @self._capture.event
         def on_frame_arrived(frame: Frame, _: InternalCaptureControl) -> None:
-            nonlocal frame_id
+            nonlocal frame_id, next_frame_at_s
             received_at_s = monotonic()
-            captured_at = datetime.now(timezone.utc)
-            if self._closed.is_set() or (target is not None and is_minimized(target.hwnd)):
+            if received_at_s < next_frame_at_s or self._closed.is_set():
                 return
+            if target is not None and is_minimized(target.hwnd):
+                return
+            next_frame_at_s = received_at_s + 1 / max_fps
             frame_id += 1
+            captured_at = datetime.now(timezone.utc)
             offer(
                 CapturedFrame(
                     session_id, frame_id, captured_at, received_at_s, frame.frame_buffer.copy()
@@ -154,3 +162,103 @@ class CaptureSession:
             self._control.wait()
         else:
             self._control.stop()
+
+
+class CaptureSession:
+    """Keep the Windows Graphics Capture runtime isolated from model inference."""
+
+    def __init__(
+        self, target: Window | None, session_id: int, offer: Callable[[CapturedFrame], None],
+        *, max_fps: float = 10.0,
+    ) -> None:
+        _require_windows()
+        args = [
+            sys.executable, "-m", "desktop_pet.vision.capture_worker", str(session_id), str(max_fps),
+        ]
+        if target is not None:
+            args.extend((str(target.hwnd), str(target.pid), str(target.thread_id)))
+        self._closed = Event()
+        self._ready = Event()
+        self._stopping = Event()
+        self._error: str | None = None
+        # The worker copies pixels only. Importing NumPy should not start a BLAS thread pool.
+        self._process = subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={**os.environ, "OPENBLAS_NUM_THREADS": "1"},
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self._reader = Thread(
+            target=self._read_output, args=(offer,), name="screen-capture-ipc", daemon=True,
+        )
+        try:
+            self._reader.start()
+            if not self._ready.wait(timeout=30):
+                raise RuntimeError("The screen capture worker did not start within 30 seconds.")
+            self.check_running()
+        except BaseException:
+            self.stop()
+            raise
+
+    @property
+    def closed(self) -> bool:
+        return self._closed.is_set()
+
+    def check_running(self) -> None:
+        if self._error is not None:
+            raise RuntimeError(self._error)
+
+    def stop(self) -> None:
+        if self._stopping.is_set():
+            return
+        self._stopping.set()
+        self._closed.set()
+        if self._process.stdin is not None:
+            self._process.stdin.close()
+        try:
+            self._process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
+        if self._reader.ident is not None:
+            self._reader.join()
+        if self._process.stdout is not None:
+            self._process.stdout.close()
+
+    def _read_output(self, offer: Callable[[CapturedFrame], None]) -> None:
+        try:
+            import numpy as np
+
+            stream = self._process.stdout
+            assert stream is not None
+            while line := stream.readline():
+                header = json.loads(line)
+                kind = header["kind"]
+                if kind == "ready":
+                    self._ready.set()
+                elif kind == "frame":
+                    width, height = header["size"]
+                    frame_bytes = stream.read(width * height * 4)
+                    if len(frame_bytes) != width * height * 4:
+                        raise RuntimeError("The screen capture worker sent an incomplete frame.")
+                    if not self._stopping.is_set():
+                        offer(CapturedFrame(
+                            header["session_id"], header["frame_id"],
+                            datetime.fromisoformat(header["captured_at"]), header["received_at_s"],
+                            np.frombuffer(frame_bytes, dtype=np.uint8).reshape(height, width, 4),
+                        ))
+                elif kind == "closed":
+                    self._closed.set()
+                    break
+                elif kind == "error":
+                    self._error = header["message"]
+                    break
+                else:
+                    raise RuntimeError("The screen capture worker sent an invalid message.")
+            if not (self.closed or self._error or self._stopping.is_set()):
+                code = self._process.wait(timeout=2)
+                self._error = f"Screen capture worker exited unexpectedly (0x{code & 0xFFFFFFFF:08X})."
+        except Exception as error:
+            if not self._stopping.is_set():
+                self._error = str(error)
+        finally:
+            self._ready.set()

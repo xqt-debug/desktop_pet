@@ -213,6 +213,18 @@ def _parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=argparse.SUPPRESS,
     )
+    watch_parser.add_argument(
+        "--ocr", dest="ocr_enabled", action=argparse.BooleanOptionalAction,
+        default=argparse.SUPPRESS, help="Run local text recognition alongside vision.",
+    )
+    watch_parser.add_argument(
+        "--ocr-max-fps", type=_inference_rate, default=argparse.SUPPRESS,
+        help="Limit OCR scans per second.",
+    )
+    watch_parser.add_argument(
+        "--ocr-max-frame-age", dest="ocr_max_frame_age_s", metavar="SECONDS",
+        type=_positive, default=argparse.SUPPRESS,
+    )
     watch_parser.set_defaults(handler=_watch)
 
     bench_parser = vision_commands.add_parser("bench", help="Measure local single-image inference")

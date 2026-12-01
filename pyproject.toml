@@ -18,6 +18,7 @@ dependencies = [
     "psutil>=6,<8",
     "python-dotenv>=1.0,<2",
     "pywin32>=308; sys_platform == 'win32'",
+    "rapidocr-onnxruntime==1.4.4",
     "torch==2.10.0",
     "torchvision==0.25.0",
     "transformers>=4.57,<5",

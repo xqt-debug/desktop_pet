@@ -36,6 +36,9 @@ py -3.11 -m venv .venv
 | `DESKTOP_PET_CHANGE_THRESHOLD` | `1.0` | 缩略图差分阈值 |
 | `DESKTOP_PET_MAX_FRAME_AGE_S` | `2.0` | 结果可发布前允许的最大帧年龄，单位为秒 |
 | `DESKTOP_PET_DETECT_CHANGES` | `true` | 是否跳过变化不足的画面，接受 `true` 或 `false` |
+| `DESKTOP_PET_OCR_ENABLED` | `false` | 是否启用独立的 CPU 文字识别 |
+| `DESKTOP_PET_OCR_MAX_FPS` | `0.5` | OCR 扫描频率上限，每秒扫描次数 |
+| `DESKTOP_PET_OCR_MAX_FRAME_AGE_S` | `10.0` | OCR 结果可发布前允许的最大帧年龄，单位为秒 |
 
 例如，调试时可用以下设置增加输入分辨率并放宽帧有效期。
 
@@ -98,6 +101,32 @@ with WindowObserver(model=model, settings=WatchSettings(max_frame_age_s=30)) as 
 ```
 
 CLI 中运行 `python -m desktop_pet vision watch`，省略 `--hwnd` 即可观察主显示器。
+
+## 异步 OCR
+
+启用 OCR 后，观察器把选中的同一帧分别送到视觉线程和 OCR 线程。两路都完成后，`read()` 返回一条包含图片描述和文字的结果。组对频率和最大帧年龄分别取视觉与 OCR 配置中较小的上限。默认最多每 2 秒启动一组推理。
+
+OCR 使用随依赖安装的 RapidOCR 模型，支持本地中英文识别。它从原始截图取像素，长边超过 2048 px 时会缩放，以限制 CPU 和内存开销。
+
+```python
+from desktop_pet import VisionModel, VisionSettings, WatchSettings, WindowObserver
+
+model = VisionModel(VisionSettings())
+settings = WatchSettings(ocr_enabled=True, max_frame_age_s=30, ocr_max_frame_age_s=30)
+with WindowObserver(model=model, settings=settings) as observer:
+    result = observer.read(timeout_s=30)
+    if result is not None:
+        print(result.observation.description)
+        print(result.ocr.text)
+```
+
+`result` 与 `result.ocr` 的 `session_id`、`frame_id` 和 `captured_at` 一致。OCR 完成但未识别到文字时，`text` 是空字符串。没有在超时前取得一组有效结果时，`read()` 返回 `None`。`read_ocr()` 也可以先读取已经完成的 OCR，组对结果仍可从 `read()` 取得。
+
+```powershell
+python -m desktop_pet vision watch --ocr
+```
+
+CLI 将 OCR 结果放在同一条 JSONL 的 `ocr` 字段里。也可以在 `.env` 设置 `DESKTOP_PET_OCR_ENABLED=true`。
 
 ## 单图推理
 
